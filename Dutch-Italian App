@@ -1,0 +1,622 @@
+from gtts import gTTS
+import tempfile
+import playsound
+import tkinter as tk
+from tkinter import messagebox
+from tkinter import simpledialog
+import random
+import os
+import re
+import subprocess
+import json
+from datetime import datetime
+import unicodedata
+import sounddevice as sd
+import soundfile as sf
+import speech_recognition as sr
+import tempfile
+import pathlib
+import deepl
+from dotenv import load_dotenv
+load_dotenv()
+
+# Paths
+data_path = r"C:\Users\pietr\Dropbox\Dutch\Tools\MyFlashcards\updated_flashcard_data.txt"
+error_log_path = os.path.join(os.path.dirname(data_path), "error_log.json")
+resource_folder = os.path.join(os.path.dirname(data_path), "data_file_folder")
+
+# New format
+FLASHCARD_LINE_REGEX = re.compile(
+    r"^(.*?)\s*-\s*(.*?)\s*-\s*correct:\s*(\d+)\s*-\s*incorrect:\s*(\d+)\s*-\s*(\d+)\s*-\s*(.*)$"
+)
+
+#Reading Dutch
+import uuid
+def speak_dutch(text):
+    try:
+        clean_text = re.sub(r'\([^)]*\)', '', text).strip() # Rimuove contenuti tra parentesi tonde per la lettura
+        temp_dir = tempfile.gettempdir()
+        filename = os.path.join(temp_dir, f"tts_{uuid.uuid4().hex}.mp3")
+        tts = gTTS(text=clean_text, lang='nl')
+        tts.save(filename)
+        playsound.playsound(filename)
+        os.remove(filename)
+    except Exception as e:
+        messagebox.showerror("Errore audio", f"Errore nella lettura vocale:\n{e}")
+
+# Utility
+def clean_translation(text):
+    return re.sub(r"\([^)]*\)|<[^>]*>", '', text).strip()
+
+def remove_accents(text):
+    return ''.join(c for c in unicodedata.normalize('NFD', text)
+        if unicodedata.category(c) != 'Mn')
+
+# Flashcards I/O
+def load_flashcards(path):
+    cards = []
+    if not os.path.exists(path):
+        messagebox.showerror("Errore", f"File non trovato: {path}")
+        return cards
+    with open(path, 'r', encoding='utf-8-sig') as f:
+        first = True
+        for line in f:
+            line = line.strip()
+            if first:
+                line = line.lstrip("\ufeff"); first = False
+            if not line:
+                continue
+            m = FLASHCARD_LINE_REGEX.match(line)
+            if not m:
+                print(f"Invalid line: {line}")
+                continue
+            d, u, c, inc, ts, ex = m.groups()
+            cards.append({
+                'dutch_raw': d.strip(),
+                'italian_raw': u.strip(),
+                'dutch': clean_translation(d.strip()),
+                'italian': clean_translation(u.strip()),
+                'correct': int(c),
+                'incorrect': int(inc),
+                'last_reviewed': int(ts) if ts else int(datetime.now().timestamp()),
+                'example': ex.strip()
+            })
+    return cards
+
+def save_flashcards(path, cards):
+    with open(path, 'w', encoding='utf-8') as f:
+        for cd in cards:
+            f.write(f"{cd['dutch_raw']} - {cd['italian_raw']} - correct: {cd['correct']} - incorrect: {cd['incorrect']} - {cd['last_reviewed']} - {cd['example']}\n")
+
+# Error log I/O
+def load_error_log():
+    if not os.path.exists(error_log_path):
+        return {}
+    with open(error_log_path, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
+def save_error_log(log):
+    with open(error_log_path, 'w', encoding='utf-8') as f:
+        json.dump(log, f, ensure_ascii=False, indent=2)
+
+def log_error(card):
+    key = f"{card['dutch_raw']}|||{card['italian_raw']}"
+    log = load_error_log()
+    if key not in log:
+        log[key] = 1
+    save_error_log(log)
+
+# Select flashcard
+def select_flashcard(cards, review_mode=False):
+    if not cards:
+        return None
+    if review_mode:
+        return random.choice(cards)
+    un = [c for c in cards if c['correct'] == 0 and c['incorrect'] == 0]
+    if un:
+        return random.choice(un)
+    now = datetime.now().timestamp()
+    weights = []
+    for c in cards:
+        days = max(1, (now - c['last_reviewed']) / 86400)
+        w = max(1, 1 + c['incorrect'] - 2 * c['correct']) + min(10, c['incorrect'] * 2) * (1.2 ** days)
+        weights.append(w)
+    return random.choices(cards, weights, k=1)[0]
+
+def word_in_filename(word, filename):
+    """Return True if the word exactly matches any dash-separated item in the filename."""
+    name_without_ext = pathlib.Path(filename).stem  # removes ".txt"
+    words_in_file = name_without_ext.lower().split('-')
+    return word.lower() in words_in_file
+
+# Main App
+class FlashcardApp:
+    
+    def __init__(self, root):
+        self.root = root
+        root.title("Dutch Flashcards")
+        root.geometry("1300x1000")
+        self.full = load_flashcards(data_path)
+        self.cards = list(self.full)
+        self.review_mode = False
+        self.total = 0
+        self.correct = 0
+        self.after_answer = False
+
+        # UI
+        self.label_mode = tk.Label(root, text="Modalità: 🔁 Test Generale", font=("Arial", 14, "bold"), fg="darkgreen")
+        self.label_mode.pack(pady=5)
+
+        self.label_error_count = tk.Label(root, text="Errori nel log: 0", font=("Arial", 14))
+        self.label_error_count.pack(pady=5)
+
+        self.label_q = tk.Label(root, text="", font=("Arial", 20))
+        self.label_q.pack(pady=10)
+
+        self.label_resp = tk.Label(root, text="", font=("Arial", 24), wraplength=750, justify="center")
+        self.label_resp.pack(pady=10)
+
+        self.label_example = tk.Label(root, text="", font=("Arial", 18), fg="black", wraplength=900, justify="left")
+        self.label_example.pack(pady=20)
+
+        self.label_translation = tk.Label(root, text="", font=("Arial", 16, "italic"), fg="gray", wraplength=900, justify="left")
+        self.label_translation.pack(pady=(0, 20))
+
+        self.entry = tk.Entry(root, font=("Arial", 24))
+        self.entry.pack(pady=10)
+        self.entry.bind("<Return>", lambda e: self.check_answer())
+
+        root.bind_all("<Alt-v>", lambda e: self.voice_input())
+        root.bind_all("<Alt-p>", lambda e: self.read_word())
+        root.bind_all("<Alt-e>", lambda e: self.read_example())
+        root.bind_all("<Alt-t>", lambda e: self.translate_example())
+
+        self.label_score = tk.Label(root, text="Percentuale corretta: 0.00%", font=("Arial", 16))
+        self.label_score.pack(pady=30)
+
+        bf_speak = tk.Frame(root)
+        bf_speak.pack(pady=5)
+        # tk.Button(bf_speak, text="🎤 Risposta Vocale", font=("Arial", 14), command=self.voice_input).pack(side=tk.LEFT, padx=5)
+        btn_voice = tk.Button(bf_speak, text="🎤 Risposta Vocale", font=("Arial", 14), underline=12, command=self.voice_input)
+        btn_voice.pack(side=tk.LEFT, padx=5)
+        btn_read = tk.Button(bf_speak, text="🔊 Leggi Parola", font=("Arial", 14), underline=9, command=self.read_word)
+        btn_read.pack(side=tk.LEFT, padx=5)
+        btn_rexample = tk.Button(bf_speak, text="🔊 Leggi Esempio", font=("Arial", 14), underline=9, command=self.read_example)
+        btn_rexample.pack(side=tk.LEFT, padx=5)
+        btn_trans = tk.Button(bf_speak, text="🌍 Traduci Esempio", font=("Arial", 14), underline=3, command=self.translate_example)
+        btn_trans.pack(side=tk.LEFT, padx=5)
+
+        tk.Button(bf_speak, text="➕ Aggiungi Esempio", font=("Arial", 14), command=self.add_example).pack(side=tk.LEFT, padx=5)
+        tk.Button(bf_speak, text="➕ Aggiungi Parola", font=("Arial", 16), command=self.add_word).pack(side=tk.LEFT, padx=5)
+        
+        bf = tk.Frame(root)
+        bf.pack(pady=5)
+        self.btn_risorsa = tk.Button(bf, text="📖 Risorsa", font=("Arial", 14), command=self.show_resource)
+        self.btn_risorsa.pack(side=tk.LEFT, padx=5)
+        self.btn_risorsa.pack_forget()  # Hide it initially
+        tk.Button(bf, text="🔍 Cerca Parola", font=("Arial", 14), command=self.search_word).pack(side=tk.LEFT, padx=5)
+        tk.Button(bf, text="⚠️ Riesame Errori", font=("Arial", 16), command=self.start_review).pack(side=tk.LEFT, padx=5)
+        tk.Button(bf, text="🔁 Test Generale", font=("Arial", 16), command=self.stop_review).pack(side=tk.LEFT, padx=5)
+        tk.Button(bf, text="🧹 Pulisci Errori", font=("Arial", 16), command=self.clear_errors).pack(side=tk.LEFT, padx=5)
+        tk.Button(bf, text="📂 Esci + Apri File di Dati", font=("Arial", 16), command=self.open_data_file).pack(side=tk.LEFT, padx=5)
+        tk.Button(bf, text="❌ Esci", font=("Arial", 16), command=self.quit).pack(side=tk.LEFT, padx=5)
+        
+
+        self.update_error_count()
+        self.next_card()
+        
+    def next_card(self):
+        if not self.cards:
+            if self.review_mode:
+                messagebox.showinfo("Riesame completato", "Hai corretto tutti gli errori! Torno al Test Generale.")
+                self.review_mode = False
+                self.cards = list(self.full)
+                self.label_mode.config(text="Modalità: 🔁 Test Generale", fg="darkgreen")
+                self.update_error_count()
+                self.next_card()
+                return
+            else:
+                messagebox.showinfo("Fine", "Non ci sono più carte.")
+                
+            return
+
+        self.card = select_flashcard(self.cards, self.review_mode)
+        self.after_answer = False
+        if self.card is None:
+            messagebox.showinfo("🎉 Fatto!", "Hai completato le carte.")
+            return
+
+        self.entry.delete(0, tk.END)
+        self.label_resp.config(text="")
+        self.label_example.config(text="")
+        self.label_translation.config(text="")
+
+        self.card['last_reviewed'] = int(datetime.now().timestamp())
+
+        if self.review_mode:
+            self.label_q.config(text=f"Italiano: {self.card['italian_raw']} ⇢ Olandese?")
+            self.answer = self.card['dutch']
+        else:
+            if random.choice([True, False]):
+                self.label_q.config(text=f"Dutch: {self.card['dutch_raw']}")
+                self.answer = self.card['italian']
+            else:
+                self.label_q.config(text=f"Italian: {self.card['italian_raw']}")
+                self.answer = self.card['dutch']
+
+        self.entry.focus()
+        self.entry.unbind("<Return>")
+        self.entry.bind("<Return>", lambda e: self.check_answer())
+        
+        # Check if there's a related resource file
+        self.resource_file = None
+        current_word = self.card['dutch'].lower()
+
+        for fname in os.listdir(resource_folder):
+            if fname.endswith(".txt") and word_in_filename(current_word, fname):
+                self.resource_file = os.path.join(resource_folder, fname)
+                break
+
+        if self.resource_file:
+            self.btn_risorsa.pack(side=tk.LEFT, padx=5)
+        else:
+            self.btn_risorsa.pack_forget()
+
+    def check_answer(self):
+        def normalize_spaces(text):
+            return re.sub(r'\s+', ' ', text.strip().lower())
+        ans = normalize_spaces(remove_accents(self.entry.get()))
+        corr_options = [normalize_spaces(remove_accents(opt)) for opt in self.answer.split('|')]
+        self.total += 1
+
+        if ans in corr_options:
+            fg, text = "green", "Giusto!"
+            if self.review_mode:
+                key = f"{self.card['dutch_raw']}|||{self.card['italian_raw']}"
+                log = load_error_log()
+                if key in log:
+                    log[key] -= 1
+                    if log[key] <= 0:
+                        del log[key]
+                        for card in self.full:
+                            if card['dutch_raw'] == self.card['dutch_raw'] and card['italian_raw'] == self.card['italian_raw']:
+                                card['correct'] = 0
+                                card['incorrect'] = 0
+                                break
+                    save_error_log(log)
+                self.cards = [c for c in self.full if f"{c['dutch_raw']}|||{c['italian_raw']}" in load_error_log()]
+                self.update_error_count()
+            else:
+                self.correct += 1
+                self.card['correct'] += 1
+        else:
+            fg, text = "red", f"Sbagliato! Corretta: {self.answer}"
+            self.card['incorrect'] += 1
+            log_error(self.card)
+            self.update_error_count()
+
+        save_flashcards(data_path, self.full)
+
+        self.update_score()
+        self.label_resp.config(text=text, fg=fg)
+
+        ex = re.sub(r'^[:\s]+', '', self.card['example'])
+        formatted = '\n'.join(line.lstrip() for line in re.sub(r'([\.!?])', r'\1\n', ex).splitlines())
+        self.label_example.config(text=formatted)
+        # Se stavamo testando solo una parola cercata, torniamo al set completo
+        if len(self.cards) == 1 and not self.review_mode:
+            self.cards = list(self.full)
+        self.entry.unbind("<Return>")
+
+        self.entry.bind("<Return>", lambda e: self.next_card())
+        self.entry.focus()
+        self.after_answer = True
+
+    def start_review(self):
+        log = load_error_log()
+        self.cards = [c for c in self.full if f"{c['dutch_raw']}|||{c['italian_raw']}" in log]
+        if not self.cards:
+            messagebox.showinfo("Info", "Nessun errore da rivedere")
+            return
+        self.review_mode = True
+        self.label_mode.config(text="Modalità: ⚠️ Riesame Errori", fg="darkred")
+        self.next_card()
+
+    def stop_review(self):
+        self.cards = list(self.full)
+        self.review_mode = False
+        self.label_mode.config(text="Modalità: 🔁 Test Generale", fg="darkgreen")
+        self.next_card()
+
+    def clear_errors(self):
+        save_error_log({})
+        self.update_error_count()
+        messagebox.showinfo("Info", "Errori cancellati")
+
+    def quit(self):
+        save_flashcards(data_path, self.full)
+        self.root.quit()
+
+    def open_data_file(self):
+        save_flashcards(data_path, self.full)
+        try:
+            if os.name == 'nt':  # Windows
+                os.startfile(data_path)
+            elif os.name == 'posix':
+                os.system(f'xdg-open "{data_path}"')  # Linux
+            else:
+                messagebox.showinfo("Non supportato", "Apertura automatica non supportata su questo sistema.")
+        except Exception as e:
+            messagebox.showerror("Errore", f"Impossibile aprire il file:\n{e}")
+        self.root.quit()
+
+    def update_score(self):
+        pct = (self.correct / self.total * 100) if self.total else 0
+        self.label_score.config(text=f"Percentuale corretta: {pct:.2f}%")
+
+    def update_error_count(self):
+        cnt = len(load_error_log())
+        clr = "red" if cnt > 10 else "darkred"
+        self.label_error_count.config(text=f"Errori nel log: {cnt}", fg=clr)
+
+    def read_word(self):
+        if hasattr(self, 'card'):
+            speak_dutch(self.card['dutch'])
+
+    def read_example(self):
+        if hasattr(self, 'card') and self.card['example']:
+            speak_dutch(self.card['example'])
+
+    def add_example(self):
+        if not hasattr(self, 'card'):
+            return
+        new_ex = simpledialog.askstring("Nuovo esempio", "Inserisci un nuovo esempio in olandese:")
+        if not new_ex:
+            return
+        # Aggiungi il nuovo esempio separato da punto se necessario
+        if self.card['example']:
+            self.card['example'] += ' ' + new_ex.strip()
+        else:
+            self.card['example'] = new_ex.strip()
+
+        # Salva aggiornamenti
+        save_flashcards(data_path, self.full)
+
+        # Aggiorna interfaccia
+        ex = re.sub(r'^[:\s]+', '', self.card['example'])
+        formatted = '\n'.join(line.lstrip() for line in re.sub(r'([\.\?])', r'\1\n', ex).splitlines())
+        self.label_example.config(text=formatted)
+
+        messagebox.showinfo("Esempio aggiunto", "Il nuovo esempio è stato salvato.")
+
+    def add_word(self):
+        dialog = AddWordDialog(self.root)
+        if not dialog.result:
+            return  # utente ha premuto Annulla o chiuso la finestra
+
+        dut = dialog.result['dutch']
+        ita = dialog.result['italian']
+        ex = dialog.result['example']
+
+        if not dut or not ita:
+            messagebox.showwarning("Campi obbligatori", "I campi Olandese e Italiano sono obbligatori.")
+            return
+
+        new_card = {
+            'dutch_raw': dut,
+            'italian_raw': ita,
+            'dutch': clean_translation(dut),
+            'italian': clean_translation(ita),
+            'correct': 0,
+            'incorrect': 0,
+            'last_reviewed': int(datetime.now().timestamp()),
+            'example': ex
+        }
+
+        self.full.append(new_card)
+        save_flashcards(data_path, self.full)
+        self.cards = list(self.full)
+
+        messagebox.showinfo("Aggiunta completata", "La nuova parola è stata salvata.")
+        
+    def voice_input(self):
+        # messagebox.showinfo("Registrazione", "Parla dopo aver premuto OK...")
+        duration = 4  # secondi di registrazione
+        samplerate = 44100  # Hz
+
+        try:
+            # Registra l'audio
+            recording = sd.rec(int(samplerate * duration), samplerate=samplerate, channels=1, dtype='int16')
+            sd.wait()
+
+            # Salva su file temporaneo
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                sf.write(f.name, recording, samplerate)
+                temp_wav = f.name
+
+            # Riconoscimento vocale
+            recognizer = sr.Recognizer()
+            with sr.AudioFile(temp_wav) as source:
+                audio = recognizer.record(source)
+
+                # Decidi la lingua in base al tipo di risposta attesa
+                if self.answer and re.match(r'^[a-zA-ZÀ-ÿ\s]+$', self.answer):  # semplice check su lettere latine
+                    lang_code = 'nl-NL' if 'italian_raw' in self.card and self.label_q.cget("text").startswith("Italian") else 'it-IT'
+                else:
+                    lang_code = 'nl-NL'
+                text = recognizer.recognize_google(audio, language=lang_code)
+ 
+            self.entry.delete(0, tk.END)
+            self.entry.insert(0, text)
+            self.entry.focus()
+            # messagebox.showinfo("Riconoscimento", "Verifica la risposta e premi Invio per confermare.")
+
+        except Exception as e:
+            messagebox.showerror("Errore", f"Errore durante la registrazione:\n{e}")
+
+    def translate_example(self):
+        if hasattr(self, 'card') and self.card['example']:
+            try:
+                DEEPL_AUTH_KEY = os.getenv("DEEPL_AUTH_KEY")
+                if not DEEPL_AUTH_KEY:
+                    messagebox.showerror(
+                        "Errore",
+                        "Chiave API DeepL non trovata.\nAssicurati di aver impostato la variabile di ambiente 'DEEPL_AUTH_KEY'."
+                    )
+                    return
+
+                original = self.card['example'].lstrip(": ").strip()
+
+                translator = deepl.Translator(DEEPL_AUTH_KEY)
+                result = translator.translate_text(original, source_lang="NL", target_lang="IT")
+
+                self.label_translation.config(text=f"Traduzione: {result.text}")
+            except Exception as e:
+                self.label_translation.config(text="")
+                messagebox.showerror("Errore Traduzione", f"Errore durante la traduzione con DeepL:\n{e}")
+        else:
+            self.label_translation.config(text="")
+            messagebox.showwarning("Nessun esempio", "Non c'è un esempio da tradurre.")
+
+    def show_resource(self):
+        if not self.resource_file or not os.path.exists(self.resource_file):
+            messagebox.showerror("Errore", "Il file risorsa non è disponibile.")
+            return
+
+        try:
+            with open(self.resource_file, "r", encoding="utf-8") as f:
+                content = f.read()
+
+            popup = tk.Toplevel(self.root)
+            popup.title("📖 Risorsa")
+            popup.geometry("600x400")
+
+            txt = tk.Text(popup, wrap="word", font=("Arial", 12))
+            txt.insert("1.0", content)
+            txt.config(state="disabled")
+            txt.pack(expand=True, fill="both", padx=10, pady=10)
+
+            tk.Button(popup, text="OK", font=("Arial", 14), command=popup.destroy).pack(pady=10)
+
+        except Exception as e:
+            messagebox.showerror("Errore", f"Impossibile leggere il file:\n{e}")
+
+    def search_word(self):
+        term = simpledialog.askstring("Cerca parola", "Inserisci una parola da cercare (olandese o italiano):")
+        if not term:
+            return
+
+        term_cleaned = remove_accents(term.strip().lower())
+        self.last_search_term = term.strip().lower()
+        matches = []
+
+        for card in self.full:
+            dutch_clean = remove_accents(card['dutch'].lower())
+            italian_clean = remove_accents(card['italian'].lower())
+            if term_cleaned in dutch_clean or term_cleaned in italian_clean:
+                matches.append(card)
+
+        if not matches:
+            messagebox.showinfo("Nessun risultato", f"Nessuna parola trovata per '{term}'.")
+            return
+
+        if len(matches) == 1:
+            self.set_card(matches[0])
+            return
+
+        # Se ci sono più risultati, mostra un popup con la lista
+        selection_win = tk.Toplevel(self.root)
+        selection_win.title("Risultati trovati")
+        selection_win.geometry("600x400")
+
+        tk.Label(selection_win, text=f"Seleziona una parola per '{term}':", font=("Arial", 14)).pack(pady=10)
+
+        listbox = tk.Listbox(selection_win, font=("Arial", 12), width=60, height=15)
+        listbox.pack(padx=20, pady=10)
+
+        for card in matches:
+            listbox.insert(tk.END, f"{card['dutch']} ⇆ {card['italian']}")
+
+        def on_select(event=None):
+            selection = listbox.curselection()
+            if selection:
+                index = selection[0]
+                self.set_card(matches[index])
+                selection_win.destroy()
+
+        btn = tk.Button(selection_win, text="Seleziona", font=("Arial", 12), command=on_select)
+        btn.pack(pady=10)
+
+        listbox.bind("<Double-Button-1>", on_select)
+
+    def set_card(self, card):
+        self.card = card
+        self.after_answer = False
+        self.cards = [card]
+        self.entry.delete(0, tk.END)
+        self.label_resp.config(text="")
+        self.label_example.config(text="")
+        self.label_translation.config(text="")
+
+        self.card['last_reviewed'] = int(datetime.now().timestamp())
+
+        # Verifica se la parola cercata era in italiano o olandese
+        # Questo controllo viene fatto rispetto alla parola cercata (ultima nel log delle ricerche)
+        last_input = getattr(self, 'last_search_term', '').strip().lower()
+        is_italian_input = remove_accents(last_input) in remove_accents(card['italian'].lower())
+
+        if is_italian_input:
+            self.label_q.config(text=f"Italiano: {card['italian_raw']} ⇢ Olandese?")
+            self.answer = card['dutch']
+        else:
+            self.label_q.config(text=f"Olandese: {card['dutch_raw']} ⇢ Italiano?")
+            self.answer = card['italian']
+
+        self.entry.focus()
+        self.entry.unbind("<Return>")
+        self.entry.bind("<Return>", lambda e: self.check_answer())
+
+        # Carica file risorsa se esiste
+        self.resource_file = None
+        current_word = card['dutch'].lower()
+        for fname in os.listdir(resource_folder):
+            if fname.endswith(".txt") and word_in_filename(current_word, fname):
+                self.resource_file = os.path.join(resource_folder, fname)
+                break
+
+        if self.resource_file:
+            self.btn_risorsa.pack(side=tk.LEFT, padx=5)
+        else:
+            self.btn_risorsa.pack_forget()
+   
+
+class AddWordDialog(simpledialog.Dialog):
+    def body(self, master):
+        self.title("➕ Aggiungi nuova parola")
+        tk.Label(master, text="Olandese:").grid(row=0, sticky="w")
+        tk.Label(master, text="Italiano:").grid(row=1, sticky="w")
+        tk.Label(master, text="Esempio:").grid(row=2, sticky="w")
+
+        self.entry_dut = tk.Entry(master, width=50)
+        self.entry_ita = tk.Entry(master, width=50)
+        self.entry_ex = tk.Entry(master, width=50)
+
+        self.entry_dut.grid(row=0, column=1, padx=10, pady=5)
+        self.entry_ita.grid(row=1, column=1, padx=10, pady=5)
+        self.entry_ex.grid(row=2, column=1, padx=10, pady=5)
+
+        return self.entry_dut  # focus iniziale
+
+    def apply(self):
+        self.result = {
+            "dutch": self.entry_dut.get().strip(),
+            "italian": self.entry_ita.get().strip(),
+            "example": self.entry_ex.get().strip()
+        }
+
+
+# Avvio
+if __name__ == "__main__":
+    root = tk.Tk()
+    FlashcardApp(root)
+    root.mainloop()
